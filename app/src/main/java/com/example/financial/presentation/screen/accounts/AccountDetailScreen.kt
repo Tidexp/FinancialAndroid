@@ -153,7 +153,8 @@ fun AccountDetailScreen(
 
                 itemsIndexed(
                     items = sortedTransactions,
-                    key = { _, transaction -> transaction.id }
+                    key = { _, transaction -> transaction.id },
+                    contentType = { _, _ -> "transaction" }
                 ) { index, transaction ->
                     val isFirst = index == 0
                     val isLast = index == sortedTransactions.lastIndex

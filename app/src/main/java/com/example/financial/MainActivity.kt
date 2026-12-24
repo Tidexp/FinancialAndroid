@@ -65,7 +65,8 @@ fun MainApp(
     val showBottomBar = currentUser != null && currentRoute != Screen.Auth.route
     val startDestination = if (currentUser == null) Screen.Auth.route else Screen.Accounts.route
 
-    val hasDueItems = remember(uiState.transactions, uiState.accounts) {
+    val currentLocale = androidx.compose.ui.platform.LocalLocale.current.platformLocale
+    val hasDueItems = remember(uiState.transactions, uiState.accounts, currentLocale) {
         val today = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
@@ -79,10 +80,11 @@ fun MainApp(
             it.status == TransactionStatus.PLANNED && it.date <= endOfToday 
         }
         
+        val sdf = SimpleDateFormat("dd MMM yyyy", currentLocale)
         val loansDue = uiState.accounts.any { account ->
             if (account.type == AccountType.LOAN && !account.firstDueDate.isNullOrBlank()) {
                 try {
-                    val date = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).parse(account.firstDueDate)?.time ?: 0L
+                    val date = sdf.parse(account.firstDueDate)?.time ?: 0L
                     date > 0 && date <= endOfToday
                 } catch (e: Exception) { false }
             } else false

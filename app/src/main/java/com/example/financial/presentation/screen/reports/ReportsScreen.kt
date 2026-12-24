@@ -81,17 +81,178 @@ private data class MutableBudgetSummary(
     val transactions: MutableList<Transaction> = mutableListOf()
 )
 
-private data class MutableMonthSummary(
+/** Income and expense of one calendar month; [monthKey] is year * 12 + zero-based month. */
+internal data class MonthCashflow(
+    val monthKey: Int,
     var income: Float = 0f,
     var expense: Float = 0f
 )
 
 @Immutable
-private data class ReportSummary(
+internal data class ReportSummary(
     val income: Double,
     val expense: Double,
     val categoryExpenses: List<Map.Entry<String, Float>>
 )
+
+private data class ReportData(
+    val transactions: List<Transaction>,
+    val summary: ReportSummary
+)
+
+internal fun filterReportTransactions(
+    transactions: List<Transaction>,
+    cutoffMillis: Long
+): List<Transaction> = transactions.filter {
+    it.date >= cutoffMillis && it.budgetId == null
+}
+
+internal fun aggregateReportTransactions(
+    transactions: List<Transaction>
+): ReportSummary {
+    var income = 0.0
+    var expense = 0.0
+    // One mutable accumulator per category avoids boxing an index and a second array lookup.
+    val categoryTotals = LinkedHashMap<String, DoubleArray>()
+
+    for (index in transactions.indices) {
+        val transaction = transactions[index]
+        val type = transaction.type
+        if (type === TransactionType.INCOME) {
+            income += transaction.amount
+        } else if (type === TransactionType.EXPENSE) {
+            expense += transaction.amount
+            val category = reportCategoryOf(transaction)
+            val total = categoryTotals[category]
+            if (total == null) {
+                categoryTotals[category] = doubleArrayOf(transaction.amount)
+            } else {
+                total[0] += transaction.amount
+            }
+        }
+    }
+
+    val categoryExpenses = ArrayList<Map.Entry<String, Float>>(categoryTotals.size)
+    for ((name, total) in categoryTotals) {
+        categoryExpenses.add(AbstractMap.SimpleImmutableEntry(name, total[0].toFloat()))
+    }
+    categoryExpenses.sortByDescending { it.value }
+
+    return ReportSummary(
+        income = income,
+        expense = expense,
+        categoryExpenses = categoryExpenses
+    )
+}
+
+/**
+ * Months in the cashflow chart. A month needs 56 dp (two 24 dp bars plus 8 dp gap) and the plot is
+ * about 347 dp wide on the 1080 px test screen, so 6 is the most that fits without overlapping.
+ */
+private const val MAX_CASHFLOW_MONTHS = 6
+
+/**
+ * Points in the net worth chart. The plot is about 912 px wide on the test screen, so 120 points are
+ * about 7.7 px apart, close to the 3 dp (7.9 px) line; denser points would only overlap.
+ */
+internal const val MAX_TREND_POINTS = 120
+
+/** Colours in the category chart, "Other" included: seven is the usual maximum for categorical palettes. */
+internal const val MAX_CATEGORY_SLICES = 7
+
+/** Largest categories first; when there are more than [maxSlices], the smallest ones are summed as "Other". */
+internal fun categorySlices(
+    categoryExpenses: List<Map.Entry<String, Float>>,
+    maxSlices: Int = MAX_CATEGORY_SLICES
+): List<Map.Entry<String, Float>> {
+    if (categoryExpenses.size <= maxSlices) return categoryExpenses
+    val otherTotal = categoryExpenses.drop(maxSlices - 1).sumOf { it.value.toDouble() }.toFloat()
+    return categoryExpenses.take(maxSlices - 1) + AbstractMap.SimpleImmutableEntry("Other", otherTotal)
+}
+
+/**
+ * Reduces [values] to at most [maxPoints] (even, at least 4) by keeping the first value, the last value
+ * and the minimum and maximum of each bucket in between, so no peak or trough disappears from the chart.
+ */
+internal fun downsampleMinMax(values: List<Float>, maxPoints: Int = MAX_TREND_POINTS): List<Float> {
+    if (values.size <= maxPoints) return values
+    val buckets = (maxPoints - 2) / 2
+    val interior = values.size - 2
+    return buildList(maxPoints) {
+        add(values.first())
+        for (bucket in 0 until buckets) {
+            val start = 1 + (bucket.toLong() * interior / buckets).toInt()
+            val end = 1 + ((bucket + 1).toLong() * interior / buckets).toInt()
+            var minIndex = start
+            var maxIndex = start
+            for (index in start until end) {
+                if (values[index] < values[minIndex]) minIndex = index
+                if (values[index] > values[maxIndex]) maxIndex = index
+            }
+            add(values[minOf(minIndex, maxIndex)])
+            add(values[maxOf(minIndex, maxIndex)])
+        }
+        add(values.last())
+    }
+}
+
+/** Latest [maxMonths] months that have transactions, oldest first, whatever the input order. */
+internal fun recentMonthlyCashflow(
+    transactions: List<Transaction>,
+    maxMonths: Int = MAX_CASHFLOW_MONTHS
+): List<MonthCashflow> {
+    val calendar = Calendar.getInstance()
+    val months = HashMap<Int, MonthCashflow>()
+
+    transactions.forEach { transaction ->
+        calendar.timeInMillis = transaction.date
+        val monthKey = calendar.get(Calendar.YEAR) * 12 + calendar.get(Calendar.MONTH)
+        val month = months.getOrPut(monthKey) { MonthCashflow(monthKey) }
+        if (transaction.type == TransactionType.INCOME) {
+            month.income += transaction.amount.toFloat()
+        } else if (transaction.type == TransactionType.EXPENSE) {
+            month.expense += transaction.amount.toFloat()
+        }
+    }
+
+    return months.values.sortedBy { it.monthKey }.takeLast(maxMonths)
+}
+
+private fun String?.nonBlankOrNull(): String? =
+    if (this == null || this.isEmpty() || this.isBlank()) null else this
+
+private fun reportCategoryOf(transaction: Transaction): String =
+    transaction.categoryId.nonBlankOrNull()
+        ?: transaction.payee.nonBlankOrNull()
+        ?: transaction.description.nonBlankOrNull()
+        ?: "General Expense"
+
+/**
+ * Remembers the filtered list and summary per period for one transactions snapshot,
+ * so switching back to a period that was already shown does not filter/aggregate again.
+ * Holds one entry per [TimePeriod], so no period of the filter is ever evicted.
+ */
+internal class ReportDataCache<K>(private val maxEntries: Int = TimePeriod.entries.size) {
+    private var source: List<Transaction>? = null
+    private val entries = LinkedHashMap<K, Pair<List<Transaction>, ReportSummary>>(8, 0.75f, true)
+
+    fun get(transactions: List<Transaction>, key: K): Pair<List<Transaction>, ReportSummary>? {
+        if (source !== transactions) {
+            source = transactions
+            entries.clear()
+            return null
+        }
+        return entries[key]
+    }
+
+    fun put(key: K, value: Pair<List<Transaction>, ReportSummary>) {
+        entries[key] = value
+        if (entries.size > maxEntries) {
+            entries.remove(entries.keys.first())
+        }
+    }
+}
+
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -102,7 +263,6 @@ fun ReportsScreen(
     val context = LocalContext.current
     val currentLocale = LocalLocale.current.platformLocale
     val uiState by viewModel.homeUiState.collectAsStateWithLifecycle()
-    val reportTransactions by viewModel.reportTransactions.collectAsStateWithLifecycle()
     var selectedPeriod by rememberSaveable { mutableStateOf(TimePeriod.THIS_MONTH) }
     var selectedCategoryTab by rememberSaveable { mutableIntStateOf(0) } // 0: Overview & AI, 1: Accounts Source, 2: Budgets Breakdown, 3: Charts & Trends
 
@@ -123,151 +283,144 @@ fun ReportsScreen(
             TimePeriod.ALL_TIME -> 0L
         }
     }
+    // Keyed by period (not cutoff millis) so revisiting a period hits; invalidated per snapshot.
+    val reportDataCache = remember { ReportDataCache<TimePeriod>() }
 
-    LaunchedEffect(cutoffMillis) {
-        viewModel.loadReportTransactions(cutoffMillis)
-    }
-
-    val filteredTransactions = remember(reportTransactions) { reportTransactions }
-
-    val reportSummary = remember(filteredTransactions) {
-        val startedAtNanos = SystemClock.elapsedRealtimeNanos()
-        var income = 0.0
-        var expense = 0.0
-        val categoryTotals = linkedMapOf<String, Float>()
-
-        filteredTransactions.forEach { transaction ->
-            when (transaction.type) {
-                TransactionType.INCOME -> income += transaction.amount
-                TransactionType.EXPENSE -> expense += transaction.amount
-                else -> Unit
-            }
-
-            if (transaction.type == TransactionType.EXPENSE) {
-                val category = transaction.categoryId?.ifBlank { null }
-                    ?: transaction.payee?.ifBlank { null }
-                    ?: transaction.description?.ifBlank { null }
-                    ?: "General Expense"
-                categoryTotals[category] =
-                    (categoryTotals[category] ?: 0f) + transaction.amount.toFloat()
-            }
+    // Filter + aggregate synchronously in one remembered step (a background hop only added
+    // frame latency); results are cached per period for the current transactions snapshot.
+    val reportData = remember(uiState.transactions, cutoffMillis) {
+        // On a cache hit both timings measure only the lookup, which is the real work done.
+        val filterStartedAtNanos = SystemClock.elapsedRealtimeNanos()
+        val cached = reportDataCache.get(uiState.transactions, selectedPeriod)
+        val filtered = cached?.first ?: filterReportTransactions(uiState.transactions, cutoffMillis)
+        val filterNanos = SystemClock.elapsedRealtimeNanos() - filterStartedAtNanos
+        val aggregationStartedAtNanos = SystemClock.elapsedRealtimeNanos()
+        val summary = cached?.second ?: aggregateReportTransactions(filtered).also {
+            reportDataCache.put(selectedPeriod, filtered to it)
         }
-
-        val categoryExpenses = categoryTotals.entries.sortedByDescending { it.value }
-        val result = ReportSummary(
-            income = income,
-            expense = expense,
-            categoryExpenses = categoryExpenses
-        )
-        PerformanceMetricStore.record(
-            context,
-            "report_aggregation",
-            SystemClock.elapsedRealtimeNanos() - startedAtNanos,
-            filteredTransactions.size
-        )
-        result
+        val aggregationNanos = SystemClock.elapsedRealtimeNanos() - aggregationStartedAtNanos
+        if (cached == null) {
+            // Uncached cost (filter + aggregate), comparable with the baseline's recomputation.
+            PerformanceMetricStore.record(
+                context,
+                "report_aggregation_compute",
+                filterNanos + aggregationNanos,
+                filtered.size
+            )
+        }
+        PerformanceMetricStore.record(context, "report_filter", filterNanos, filtered.size)
+        PerformanceMetricStore.record(context, "report_aggregation", aggregationNanos, filtered.size)
+        ReportData(filtered, summary)
     }
+    val filteredTransactions = reportData.transactions
+    val reportSummary = reportData.summary
 
     var accountReports by remember(filteredTransactions) {
         mutableStateOf<Map<String, AccountReportSummary>?>(null)
     }
-    LaunchedEffect(filteredTransactions, selectedCategoryTab) {
-        if (selectedCategoryTab == 1 && accountReports == null) {
-            val startedAtNanos = SystemClock.elapsedRealtimeNanos()
-            val summaries = withContext(Dispatchers.Default) {
-                val accountSummaries = mutableMapOf<String, MutableAccountSummary>()
-                filteredTransactions.forEach { transaction ->
-                    val accountFrom = accountSummaries.getOrPut(transaction.fromAccountId) {
-                        MutableAccountSummary()
-                    }
-                    accountFrom.transactions.add(transaction)
-                    when (transaction.type) {
-                        TransactionType.INCOME -> accountFrom.income += transaction.amount
-                        TransactionType.EXPENSE, TransactionType.TRANSFER ->
-                            accountFrom.expense += transaction.amount
-                        else -> Unit
-                    }
-
-                    transaction.toAccountId?.let { toAccountId ->
-                        val accountTo = accountSummaries.getOrPut(toAccountId) {
+    // Only composed while its tab is open, so period changes on other tabs do not restart it.
+    if (selectedCategoryTab == 1) {
+        LaunchedEffect(filteredTransactions) {
+            if (accountReports == null) {
+                val startedAtNanos = SystemClock.elapsedRealtimeNanos()
+                val summaries = withContext(Dispatchers.Default) {
+                    val accountSummaries = mutableMapOf<String, MutableAccountSummary>()
+                    filteredTransactions.forEach { transaction ->
+                        val accountFrom = accountSummaries.getOrPut(transaction.fromAccountId) {
                             MutableAccountSummary()
                         }
-                        accountTo.transactions.add(transaction)
-                        if (transaction.type == TransactionType.TRANSFER) {
-                            accountTo.income += transaction.amount
+                        accountFrom.transactions.add(transaction)
+                        when (transaction.type) {
+                            TransactionType.INCOME -> accountFrom.income += transaction.amount
+                            TransactionType.EXPENSE, TransactionType.TRANSFER ->
+                                accountFrom.expense += transaction.amount
+                            else -> Unit
+                        }
+
+                        transaction.toAccountId?.let { toAccountId ->
+                            val accountTo = accountSummaries.getOrPut(toAccountId) {
+                                MutableAccountSummary()
+                            }
+                            accountTo.transactions.add(transaction)
+                            if (transaction.type == TransactionType.TRANSFER) {
+                                accountTo.income += transaction.amount
+                            }
                         }
                     }
-                }
 
-                accountSummaries.mapValues { (_, summary) ->
-                    AccountReportSummary(
-                        transactions = summary.transactions,
-                        income = summary.income,
-                        expense = summary.expense
-                    )
+                    accountSummaries.mapValues { (_, summary) ->
+                        AccountReportSummary(
+                            transactions = summary.transactions,
+                            income = summary.income,
+                            expense = summary.expense
+                        )
+                    }
                 }
+                accountReports = summaries
+                PerformanceMetricStore.record(
+                    context,
+                    "report_account_aggregation",
+                    SystemClock.elapsedRealtimeNanos() - startedAtNanos,
+                    filteredTransactions.size
+                )
             }
-            accountReports = summaries
-            PerformanceMetricStore.record(
-                context,
-                "report_account_aggregation",
-                SystemClock.elapsedRealtimeNanos() - startedAtNanos,
-                filteredTransactions.size
-            )
         }
     }
 
     var budgetReports by remember(filteredTransactions, uiState.budgets) {
         mutableStateOf<Map<String, BudgetReportSummary>?>(null)
     }
-    LaunchedEffect(filteredTransactions, uiState.budgets, selectedCategoryTab) {
-        if (selectedCategoryTab == 2 && budgetReports == null) {
-            val startedAtNanos = SystemClock.elapsedRealtimeNanos()
-            val summaries = withContext(Dispatchers.Default) {
-                val budgetSummaries = mutableMapOf<String, MutableBudgetSummary>()
-                filteredTransactions.forEach { transaction ->
-                    val matchingBudgetId = transaction.budgetId
-                    if (matchingBudgetId != null) {
-                        budgetSummaries.getOrPut(matchingBudgetId) {
-                            MutableBudgetSummary()
-                        }.transactions.add(transaction)
-                    } else {
-                        uiState.budgets.forEach { budget ->
-                            val typeMatches =
-                                transaction.type == if (budget.isIncome) {
-                                    TransactionType.INCOME
-                                } else {
-                                    TransactionType.EXPENSE
-                                }
-                            val accountMatches =
-                                budget.accountIds.isEmpty() ||
-                                    budget.accountIds.contains(transaction.fromAccountId)
-                            val categoryMatches = budget.categories.isEmpty() ||
-                                budget.categories.any {
-                                    it.equals(transaction.payee, true) ||
-                                        it.equals(transaction.description, true)
-                                }
+    // Only composed while its tab is open, so period changes on other tabs do not restart it.
+    if (selectedCategoryTab == 2) {
+        LaunchedEffect(filteredTransactions, uiState.budgets) {
+            if (budgetReports == null) {
+                val startedAtNanos = SystemClock.elapsedRealtimeNanos()
+                val summaries = withContext(Dispatchers.Default) {
+                    val budgetSummaries = mutableMapOf<String, MutableBudgetSummary>()
+                    filteredTransactions.forEach { transaction ->
+                        val matchingBudgetId = transaction.budgetId
+                        if (matchingBudgetId != null) {
+                            budgetSummaries.getOrPut(matchingBudgetId) {
+                                MutableBudgetSummary()
+                            }.transactions.add(transaction)
+                        } else {
+                            uiState.budgets.forEach { budget ->
+                                val typeMatches =
+                                    transaction.type == if (budget.isIncome) {
+                                        TransactionType.INCOME
+                                    } else {
+                                        TransactionType.EXPENSE
+                                    }
+                                val accountMatches =
+                                    budget.accountIds.isEmpty() ||
+                                        budget.accountIds.contains(transaction.fromAccountId)
+                                val categoryMatches = budget.categories.isEmpty() ||
+                                    budget.categories.any {
+                                        it.equals(transaction.payee, true) ||
+                                            it.equals(transaction.description, true)
+                                    }
 
-                            if (typeMatches && accountMatches && categoryMatches) {
-                                budgetSummaries.getOrPut(budget.id) {
-                                    MutableBudgetSummary()
-                                }.transactions.add(transaction)
+                                if (typeMatches && accountMatches && categoryMatches) {
+                                    budgetSummaries.getOrPut(budget.id) {
+                                        MutableBudgetSummary()
+                                    }.transactions.add(transaction)
+                                }
                             }
                         }
                     }
-                }
 
-                budgetSummaries.mapValues { (_, summary) ->
-                    BudgetReportSummary(transactions = summary.transactions)
+                    budgetSummaries.mapValues { (_, summary) ->
+                        BudgetReportSummary(transactions = summary.transactions)
+                    }
                 }
+                budgetReports = summaries
+                PerformanceMetricStore.record(
+                    context,
+                    "report_budget_aggregation",
+                    SystemClock.elapsedRealtimeNanos() - startedAtNanos,
+                    filteredTransactions.size
+                )
             }
-            budgetReports = summaries
-            PerformanceMetricStore.record(
-                context,
-                "report_budget_aggregation",
-                SystemClock.elapsedRealtimeNanos() - startedAtNanos,
-                filteredTransactions.size
-            )
         }
     }
 
@@ -358,6 +511,12 @@ fun ReportsScreen(
             }
         }
     }
+
+    // Stable callbacks let AiAdviceCard skip recomposition when only the period changes;
+    // rememberUpdatedState still invokes the latest generateAiAdvice with current data.
+    val latestGenerateAiAdvice by rememberUpdatedState<() -> Unit> { generateAiAdvice() }
+    val onGenerateAdvice = remember { { latestGenerateAiAdvice() } }
+    val onOpenApiKeyDialog = remember { { showApiKeyDialog = true } }
 
     if (showApiKeyDialog) {
         AlertDialog(
@@ -520,8 +679,8 @@ fun ReportsScreen(
                     AiAdviceCard(
                         aiAdviceText = cachedAiAdviceText,
                         isLoadingAi = isLoadingAi,
-                        onGenerateAdvice = { generateAiAdvice() },
-                        onOpenApiKeyDialog = { showApiKeyDialog = true },
+                        onGenerateAdvice = onGenerateAdvice,
+                        onOpenApiKeyDialog = onOpenApiKeyDialog,
                         onOpenAiChat = onOpenAiChat
                     )
                 }
@@ -943,20 +1102,8 @@ fun CashflowBarChart(transactions: List<Transaction>) {
     val monthsData = remember(transactions, currentLocale) {
         val sdf = SimpleDateFormat("MMM", currentLocale)
         val monthCalendar = Calendar.getInstance()
-        val grouped = linkedMapOf<Int, MutableMonthSummary>()
 
-        transactions.forEach { transaction ->
-            monthCalendar.timeInMillis = transaction.date
-            val monthKey = monthCalendar.get(Calendar.YEAR) * 12 + monthCalendar.get(Calendar.MONTH)
-            val summary = grouped.getOrPut(monthKey) { MutableMonthSummary() }
-            if (transaction.type == TransactionType.INCOME) {
-                summary.income += transaction.amount.toFloat()
-            } else if (transaction.type == TransactionType.EXPENSE) {
-                summary.expense += transaction.amount.toFloat()
-            }
-        }
-
-        grouped.entries.toList().takeLast(6).map { (monthKey, summary) ->
+        recentMonthlyCashflow(transactions).map { (monthKey, income, expense) ->
             monthCalendar.set(
                 monthKey / 12,
                 monthKey % 12,
@@ -966,7 +1113,7 @@ fun CashflowBarChart(transactions: List<Transaction>) {
                 0
             )
             monthCalendar.set(Calendar.MILLISECOND, 0)
-            MonthSummary(sdf.format(monthCalendar.time), summary.income, summary.expense)
+            MonthSummary(sdf.format(monthCalendar.time), income, expense)
         }
     }
 
@@ -1060,19 +1207,7 @@ fun CategoryDonutChart(categoryExpenses: List<Map.Entry<String, Float>>) {
         return
     }
 
-    val displayCategories = remember(categoryExpenses) {
-        val topCategories = categoryExpenses.take(7)
-        val remaining = categoryExpenses.drop(7)
-        if (remaining.isEmpty()) {
-            topCategories
-        } else {
-            val otherTotal = remaining.sumOf { it.value.toDouble() }.toFloat()
-            topCategories + object : Map.Entry<String, Float> {
-                override val key: String = "Other"
-                override val value: Float = otherTotal
-            }
-        }
-    }
+    val displayCategories = remember(categoryExpenses) { categorySlices(categoryExpenses) }
 
     val totalExpense = remember(displayCategories) {
         displayCategories.sumOf { it.value.toDouble() }.toFloat()
@@ -1083,7 +1218,7 @@ fun CategoryDonutChart(categoryExpenses: List<Map.Entry<String, Float>>) {
     val sliceColors = remember {
         listOf(
             Color(0xFF1E88E5), Color(0xFFE53935), Color(0xFF4CAF50), Color(0xFFFB8C00),
-            Color(0xFF8E24AA), Color(0xFF00ACC1), Color(0xFFFFB300), Color(0xFFD81B60)
+            Color(0xFF8E24AA), Color(0xFF00ACC1), Color(0xFFFFB300)
         )
     }
 
@@ -1128,7 +1263,7 @@ fun CategoryDonutChart(categoryExpenses: List<Map.Entry<String, Float>>) {
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            categoryExpenses.take(5).forEachIndexed { index, entry ->
+            displayCategories.forEachIndexed { index, entry ->
                 val percent = if (totalExpense > 0) (entry.value / totalExpense) * 100f else 0f
                 val color = sliceColors[index % sliceColors.size]
 
@@ -1165,17 +1300,7 @@ fun NetWorthTrendChart(transactions: List<Transaction>) {
             cumulativePoints.add(runningBalance)
         }
 
-        if (cumulativePoints.size <= 120) {
-            cumulativePoints
-        } else {
-            val step = (cumulativePoints.size - 1).toFloat() / 119f
-            buildList {
-                for (index in 0 until 120) {
-                    val sourceIndex = (index * step).toInt().coerceIn(0, cumulativePoints.lastIndex)
-                    add(cumulativePoints[sourceIndex])
-                }
-            }.distinct()
-        }
+        downsampleMinMax(cumulativePoints)
     }
 
     if (trendData.isEmpty()) {

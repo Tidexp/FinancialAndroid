@@ -180,7 +180,7 @@ try {
 
 if ($Version -eq "both" -and (Test-Path $resolvedOutputPath)) {
     $currentRun = @(Import-Csv -LiteralPath $resolvedOutputPath | Where-Object { $_.RunId -eq $runId })
-    $summaryRows = foreach ($group in ($currentRun | Group-Object -Property DatasetSize, Metric)) {
+    $summaryRows = foreach ($group in ($currentRun | Group-Object -Property DatasetSize, ItemCount, Metric)) {
         $baselineValues = @($group.Group | Where-Object { $_.Version -eq "baseline" } | ForEach-Object { [double]$_.Value } | Sort-Object)
         $optimizedValues = @($group.Group | Where-Object { $_.Version -eq "optimized" } | ForEach-Object { [double]$_.Value } | Sort-Object)
         if ($baselineValues.Count -eq 0 -or $optimizedValues.Count -eq 0) {
@@ -210,6 +210,7 @@ if ($Version -eq "both" -and (Test-Path $resolvedOutputPath)) {
 
         [pscustomobject]@{
             DatasetSize      = $group.Group[0].DatasetSize
+            ItemCount        = $group.Group[0].ItemCount
             Metric           = $metricName
             BaselineMedian   = [Math]::Round($baselineMedian, 3)
             OptimizedMedian  = [Math]::Round($optimizedMedian, 3)

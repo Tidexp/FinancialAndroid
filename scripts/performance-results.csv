@@ -1,0 +1,6 @@
+"Timestamp","Version","Device","Scenario","AiFlow","DatasetSize","Sample","ElapsedMs","FirstContentMs","TotalMs","TotalFrames","JankyFrames","JankyPercent","P95FrameMs","PssBeforeKb","PssAfterKb","Notes"
+"2026-11-24T17:40:08.5815657+07:00","baseline","emulator-5554","report-load","","5000","1","2324",,,,,,,,,""
+"2026-11-24T17:40:11.6900775+07:00","baseline","emulator-5554","report-load","","5000","2","1002",,,,,,,,,""
+"2026-11-24T17:40:23.6451411+07:00","baseline","emulator-5554","report-load","","5000","3","2160",,,,,,,,,""
+"2026-11-24T17:40:24.6837636+07:00","baseline","emulator-5554","report-load","","5000","4","509",,,,,,,,,""
+"2026-11-24T17:40:25.4205359+07:00","baseline","emulator-5554","report-load","","5000","5","271",,,,,,,,,""

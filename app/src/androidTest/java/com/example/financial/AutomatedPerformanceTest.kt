@@ -1,5 +1,6 @@
 package com.example.financial
 
+import android.os.Debug
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -8,6 +9,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
@@ -83,6 +85,7 @@ class AutomatedPerformanceTest {
             val readyMetric = if (currentVariant) "report_aggregation" else "report_filter"
             val initialReportStart = SystemClock.elapsedRealtimeNanos()
             composeRule.onNodeWithText("Reports").performClick()
+            composeRule.onNodeWithText("This Month").performClick().assertIsSelected()
             composeRule.waitUntil(30_000) {
                 val parts = metricPreferences.getString(readyMetric, null)?.split("|")
                 val itemCount = parts?.getOrNull(1)?.toIntOrNull() ?: 0
@@ -121,11 +124,17 @@ class AutomatedPerformanceTest {
             } else {
                 "report_category_aggregation"
             }
+            val reportGcBefore = gcStats()
             repeat(repeats) { iteration ->
                 val period = if (iteration % 2 == 0) "3 Months" else "All Time"
+                shell("dumpsys gfxinfo $packageName reset")
                 val startedAtNanos = SystemClock.elapsedRealtimeNanos()
                 composeRule.onNodeWithText(period).performClick()
-                waitForMetric(metricPreferences, aggregateMetric, startedAtNanos)
+                val itemCount = waitForMetric(
+                    metricPreferences,
+                    aggregateMetric,
+                    startedAtNanos
+                )
                 val sample = iteration + 1
                 emit(
                     runId,
@@ -134,7 +143,7 @@ class AutomatedPerformanceTest {
                     sample,
                     "report_refresh_ms",
                     (SystemClock.elapsedRealtimeNanos() - startedAtNanos) / 1_000_000.0,
-                    datasetSize
+                    itemCount
                 )
                 emitAggregationMetrics(
                     metricPreferences,
@@ -144,7 +153,15 @@ class AutomatedPerformanceTest {
                     sample,
                     currentVariant
                 )
+                composeRule.waitForIdle()
+                emitPeriodFrameMetrics(runId, version, datasetSize, sample, itemCount)
+                emitCacheMetrics(metricPreferences, runId, version, datasetSize, sample, startedAtNanos)
             }
+            emitGcMetrics(reportGcBefore, "report", runId, version, datasetSize)
+
+            val resetPeriodStartedAtNanos = SystemClock.elapsedRealtimeNanos()
+            composeRule.onNodeWithText("This Month").performClick().assertIsSelected()
+            waitForMetric(metricPreferences, readyMetric, resetPeriodStartedAtNanos)
 
             collectInteractionMetrics(
                 datasetSize,
@@ -167,6 +184,88 @@ class AutomatedPerformanceTest {
                 repeats,
                 runId,
                 version
+            )
+        }
+    }
+
+    // ---- additional measurements: frame CPU per period change, GC activity, Java heap, cache ----
+
+    private fun gcStats(): Pair<Long, Long> =
+        (Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull() ?: 0L) to
+            (Debug.getRuntimeStat("art.gc.gc-time")?.toLongOrNull() ?: 0L)
+
+    private fun emitGcMetrics(
+        before: Pair<Long, Long>,
+        prefix: String,
+        runId: String,
+        version: String,
+        datasetSize: Int
+    ) {
+        val after = gcStats()
+        emit(runId, version, datasetSize, 0, "${prefix}_gc_count", (after.first - before.first).toDouble(), 0)
+        emit(runId, version, datasetSize, 0, "${prefix}_gc_time_ms", (after.second - before.second).toDouble(), 0)
+        val runtime = Runtime.getRuntime()
+        emit(
+            runId,
+            version,
+            datasetSize,
+            0,
+            "${prefix}_java_heap_used_kb",
+            (runtime.totalMemory() - runtime.freeMemory()) / 1024.0,
+            0
+        )
+    }
+
+    /** CPU time (animation + layout + draw) of the heaviest frame after a period tap, from framestats. */
+    private fun emitPeriodFrameMetrics(
+        runId: String,
+        version: String,
+        datasetSize: Int,
+        sample: Int,
+        itemCount: Int
+    ) {
+        var header: List<String>? = null
+        var heaviestNanos = 0L
+        var frames = 0
+        shell("dumpsys gfxinfo $packageName framestats").lineSequence().forEach { line ->
+            if (line.startsWith("Flags,")) {
+                header = line.split(",")
+            } else if (header != null && line.startsWith("0,")) {
+                val values = line.split(",")
+                val columns = header!!
+                fun column(name: String) = values.getOrNull(columns.indexOf(name))?.toLongOrNull() ?: 0L
+                frames++
+                heaviestNanos = maxOf(heaviestNanos, column("SyncStart") - column("AnimationStart"))
+            }
+        }
+        if (frames > 0) {
+            emit(runId, version, datasetSize, sample, "report_period_frame_cpu_ms", heaviestNanos / 1_000_000.0, itemCount)
+            emit(runId, version, datasetSize, sample, "report_period_frames", frames.toDouble(), itemCount)
+        }
+    }
+
+    /** Optimized only: whether the period result came from ReportDataCache and the uncached compute time. */
+    private fun emitCacheMetrics(
+        preferences: android.content.SharedPreferences,
+        runId: String,
+        version: String,
+        datasetSize: Int,
+        sample: Int,
+        startedAtNanos: Long
+    ) {
+        val parts = preferences.getString("report_aggregation_compute", null)?.split("|") ?: return
+        val recordedAtNanos = parts.getOrNull(2)?.toLongOrNull() ?: return
+        val miss = recordedAtNanos >= startedAtNanos
+        emit(runId, version, datasetSize, sample, "report_cache_hit", if (miss) 0.0 else 1.0, 0)
+        if (miss) {
+            emit(
+                runId,
+                version,
+                datasetSize,
+                sample,
+                "report_aggregation_compute_ms",
+                (parts[0].toLongOrNull() ?: 0L) / 1_000_000.0,
+                parts.getOrNull(1)?.toIntOrNull() ?: 0
             )
         }
     }
@@ -316,6 +415,7 @@ class AutomatedPerformanceTest {
 
         shell("dumpsys gfxinfo $packageName reset")
         val pssBeforeKb = readPssKb(shell("dumpsys meminfo $packageName"))
+        val accountGcBefore = gcStats()
         repeat(repeats) { iteration ->
             val startedAtNanos = SystemClock.elapsedRealtimeNanos()
             composeRule.onNodeWithText("Performance Account 1").performClick()
@@ -356,6 +456,7 @@ class AutomatedPerformanceTest {
             }
         }
 
+        emitGcMetrics(accountGcBefore, "account", runId, version, datasetSize)
         val graphics = shell("dumpsys gfxinfo $packageName")
         val pssAfterKb = readPssKb(shell("dumpsys meminfo $packageName"))
         emitGraphicsMetrics(graphics, runId, version, datasetSize, "account_")
@@ -411,10 +512,14 @@ class AutomatedPerformanceTest {
         name: String,
         startedAtNanos: Long,
         expectedCount: Int? = null
-    ) {
+    ): Int {
         composeRule.waitUntil(30_000) {
             metricRecordedAfter(preferences, name, startedAtNanos, expectedCount)
         }
+        val parts = preferences.getString(name, null)?.split("|")
+            ?: throw AssertionError("Metric '$name' disappeared after it was recorded.")
+        return parts.getOrNull(1)?.toIntOrNull()
+            ?: throw AssertionError("Metric '$name' has no valid item count.")
     }
 
     private fun metricRecordedAfter(

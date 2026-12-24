@@ -43,8 +43,11 @@ fun NavGraph(
             AuthScreen(
                 viewModel = authViewModel,
                 onAuthSuccess = {
-                    navController.navigate(Screen.Accounts.route) {
-                        popUpTo(Screen.Auth.route) { inclusive = true }
+                    if (navController.currentDestination?.route == Screen.Auth.route) {
+                        navController.navigate(Screen.Accounts.route) {
+                            popUpTo(Screen.Auth.route) { inclusive = true }
+                            launchSingleTop = true
+                        }
                     }
                 }
             )
@@ -575,8 +578,11 @@ fun NavGraph(
                 authViewModel = authViewModel,
                 financialViewModel = viewModel,
                 onLogOut = {
-                    navController.navigate(Screen.Auth.route) {
-                        popUpTo(0) { inclusive = true }
+                    if (navController.currentDestination?.route != Screen.Auth.route) {
+                        navController.navigate(Screen.Auth.route) {
+                            popUpTo(0) { inclusive = true }
+                            launchSingleTop = true
+                        }
                     }
                 }
             )

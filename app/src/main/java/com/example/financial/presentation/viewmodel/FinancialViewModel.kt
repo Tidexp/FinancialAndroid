@@ -43,6 +43,15 @@ data class StatisticsUiState(
     val isLoading: Boolean = false
 )
 
+/**
+ * Transactions sent with an AI question: about three months of activity at roughly 47 payments a month.
+ * At about 400 characters each this is near 15,000 tokens, under 2% of the model's input limit.
+ */
+private const val AI_CONTEXT_TRANSACTIONS = 150
+
+/** Cached AI answers. A full cache stays near 1 MB, about 1% of the smallest heap Android allows at 420 dpi. */
+private const val AI_CACHE_ENTRIES = 32
+
 class FinancialViewModel(
     private val repository: FinancialRepository,
     private val authRepository: AuthRepository,
@@ -75,24 +84,7 @@ class FinancialViewModel(
     private val _homeUiState = MutableStateFlow(HomeUiState(isLoading = true))
     val homeUiState: StateFlow<HomeUiState> = _homeUiState.asStateFlow()
 
-    private val _reportTransactions = MutableStateFlow<List<Transaction>>(emptyList())
-    val reportTransactions: StateFlow<List<Transaction>> = _reportTransactions.asStateFlow()
-    private var reportTransactionsJob: Job? = null
-
-    fun loadReportTransactions(startDateMillis: Long) {
-        reportTransactionsJob?.cancel()
-        _reportTransactions.value = emptyList()
-        reportTransactionsJob = viewModelScope.launch {
-            repository.getReportTransactions(startDateMillis).collect { transactions ->
-                _reportTransactions.value = transactions
-            }
-        }
-    }
-
     private fun clearAccountScopedUiData() {
-        reportTransactionsJob?.cancel()
-        reportTransactionsJob = null
-        _reportTransactions.value = emptyList()
         aiResponseCache.clear()
         _streamingAiText.value = ""
     }
@@ -124,9 +116,9 @@ class FinancialViewModel(
     private val _streamingAiText = MutableStateFlow("")
     val streamingAiText: StateFlow<String> = _streamingAiText.asStateFlow()
 
-    private val aiResponseCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+    private val aiResponseCache = object : LinkedHashMap<String, String>(AI_CACHE_ENTRIES, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-            return size > 32
+            return size > AI_CACHE_ENTRIES
         }
     }
 
@@ -143,7 +135,7 @@ class FinancialViewModel(
                 val state = homeUiState.value
                 val accountsSummary = state.accounts.joinToString("; ") { "${it.name}: ${it.balance}" }
                 val budgetsSummary = state.budgets.joinToString("; ") { "${it.name}: ${it.spent}/${it.amount}" }
-                val recentTransactions = state.transactions.sortedByDescending { it.date }.take(150)
+                val recentTransactions = state.transactions.sortedByDescending { it.date }.take(AI_CONTEXT_TRANSACTIONS)
                 val accountsById = state.accounts.associateBy { it.id }
                 val budgetsById = state.budgets.associateBy { it.id }
                 val transactionDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
@@ -212,7 +204,7 @@ class FinancialViewModel(
 
                 val prompt = """
                 You are an expert personal financial advisor assistant.
-                The following transaction list contains the 150 most recent transactions in the app. Use the explicit type and status; do not infer the transaction type from its amount sign, category, payee, or description. INCOME is money received and must never be counted as spending. EXPENSE is spending. TRANSFER and EXCHANGE are movements between accounts/holdings and are not ordinary income or expenses. ADJUSTMENT changes a balance and is not ordinary income or spending. BUY is an investment purchase; SELL is an investment sale. Distinguish investment proceeds/purchases from ordinary income/expenses. Respect transaction status and do not treat PLANNED transactions as completed.
+                The following transaction list contains up to $AI_CONTEXT_TRANSACTIONS most recent transactions in the app. Use the explicit type and status; do not infer the transaction type from its amount sign, category, payee, or description. INCOME is money received and must never be counted as spending. EXPENSE is spending. TRANSFER and EXCHANGE are movements between accounts/holdings and are not ordinary income or expenses. ADJUSTMENT changes a balance and is not ordinary income or spending. BUY is an investment purchase; SELL is an investment sale. Distinguish investment proceeds/purchases from ordinary income/expenses. Respect transaction status and do not treat PLANNED transactions as completed.
                 Here is the user's current financial context:
                 Accounts: $accountsSummary
                 Budgets: $budgetsSummary
@@ -289,9 +281,7 @@ class FinancialViewModel(
         _isPerformanceSeedRunning.value = true
         _performanceSeedStatus.value = "Creating $count test transactions..."
         homeDataJob?.cancel()
-        reportTransactionsJob?.cancel()
         _homeUiState.update { it.copy(isLoading = true) }
-        _reportTransactions.value = emptyList()
         viewModelScope.launch(Dispatchers.IO) {
             val startedAt = System.nanoTime()
             try {
@@ -318,9 +308,7 @@ class FinancialViewModel(
 
         _isPerformanceSeedRunning.value = true
         homeDataJob?.cancel()
-        reportTransactionsJob?.cancel()
         _homeUiState.update { it.copy(isLoading = true) }
-        _reportTransactions.value = emptyList()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 repository.clearGuestPerformanceData()
@@ -806,7 +794,6 @@ class FinancialViewModel(
                     isLoading = true
                 )
             }
-            _reportTransactions.value = emptyList()
             combine(
                 repository.getAccounts(),
                 repository.getAccountGroups(),

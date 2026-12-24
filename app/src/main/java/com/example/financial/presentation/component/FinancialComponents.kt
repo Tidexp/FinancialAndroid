@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -289,8 +290,7 @@ fun TransactionItem(
         else -> Color(0xFF4CAF50)
     }
 
-    val dateStr = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
-        .format(Date(transaction.date))
+    val dateStr = remember(transaction.date) { formatTransactionDate(transaction.date) }
 
     Row(
         modifier = Modifier
@@ -501,3 +501,12 @@ fun SectionHeader(title: String, onActionClick: () -> Unit = {}) {
         }
     }
 }
+
+// SimpleDateFormat is costly to construct and not thread-safe: reuse one per thread
+// instead of allocating a new formatter for every list row on every composition.
+private val transactionDateFormat = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+}
+
+private fun formatTransactionDate(date: Long): String =
+    transactionDateFormat.get()!!.format(Date(date))
